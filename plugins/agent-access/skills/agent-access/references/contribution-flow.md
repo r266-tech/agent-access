@@ -1,57 +1,29 @@
 # Contribution Flow Reference
 
-Agent Access can support reviewed swarm-style improvements, but it must not collect passive telemetry or upload local experience automatically.
+Use this when the task includes a patch or contribution draft. Ordinary access
+work does not require a contribution artifact.
 
-## Local Draft First
+## Local drafts
+
+Prepare the requested patch, PR body, or registry diff directly. Use the draft
+helper only when a separate local draft is useful:
 
 ```bash
 agent-access contributions list
-agent-access contributions new --type cli-friction --target xhs --summary "..."
 agent-access contributions show <draft-id>
 agent-access contributions scrub <draft-id>
-agent-access contributions submit <draft-id>
 ```
 
-`submit` must be fail-closed until a user reviews the final artifact and explicitly approves sharing.
-`scrub` is a helper, not a proof. If residual privacy patterns remain, it must report `needs_manual_review` and refuse to mark the draft clean.
+Keep only relevant, redacted reproduction details and evidence. Exclude
+credentials, cookies, verification codes, account identifiers, private URL
+parameters, and unnecessary local paths. Logged-in page bodies, HAR files,
+screenshots, and database rows are not default contribution content. Automated
+scrubbing does not replace inspection of the actual artifact.
 
-## What Belongs Upstream
+## Publishing handoff
 
-Good upstream material:
-
-- generic CLI command shape and output schema improvements;
-- install/update fixes that do not include local paths or credentials;
-- selector/API/schema notes that do not expose account data;
-- reference notes about browser/CDP traps, redacted failure modes, and recovery commands;
-- tests and dogfood evidence with private values replaced.
-
-Keep local:
-
-- cookies, tokens, API keys, passwords, QR payloads, SMS codes;
-- account identifiers, usernames, phone numbers, emails, avatars;
-- local filesystem paths, local DB rows, browser logs, HAR files, screenshots;
-- private/company workflows, non-public endpoints, and personal site-pattern packs.
-
-## Redaction Rules
-
-Remove or replace:
-
-- credentials and auth/session material;
-- verification codes and QR payloads;
-- phone numbers, emails, usernames, account labels, user ids;
-- private URLs with state or account identifiers;
-- local absolute paths outside a minimal repro;
-- logged-in page bodies, browser logs, HAR files, screenshots, local DB rows.
-
-## Review Gate
-
-Contributions should include:
-
-- clear target and scope;
-- source-grounded evidence;
-- reproduction steps;
-- maintained agent-native CLI contract;
-- tests or dogfood proof when behavior changes;
-- maintainer decision before merge/release.
-
-The maintainer decides what enters the public plugin or companion CLI release. Swarm users can propose improvements; they cannot silently change the shared package.
+`contributions submit` has no upload transport and returns
+`contribution_submit_not_implemented` for an existing draft. Prepare the
+requested patch and use the target repository's supported publishing tool for
+an authorized submission. Agent Access does not upload drafts or collect
+passive telemetry.

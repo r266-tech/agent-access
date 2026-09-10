@@ -12,11 +12,20 @@ const PACKAGED_REGISTRY_PATH = path.join(ROOT, 'registry.json');
 const REGISTRY_PATH = process.env.AGENT_ACCESS_REGISTRY || PACKAGED_REGISTRY_PATH;
 const MANIFEST_PATH = process.env.AGENT_ACCESS_MANIFEST || path.join(ROOT, 'cli-manifest.json');
 const STATE_DIR = process.env.AGENT_ACCESS_STATE_DIR || path.join(os.homedir(), '.agent-access');
-const AUTH_STATE_PATH = path.join(STATE_DIR, 'auth-state.json');
 const CONTRIBUTIONS_DIR = path.join(STATE_DIR, 'contributions');
 const BUNDLED_CLI_ROOT = path.join(ROOT, 'companion-clis');
 
 const NOW = () => new Date().toISOString();
+const NON_PROMOTED_LEVELS = new Set([
+  'unverified',
+  'experimental-fallback',
+  'source-pending',
+]);
+
+const BOOLEAN_OPTIONS = new Set([
+  'help', 'human', 'json', 'run', 'secret-stdin', 'force', 'write',
+  'allow-removals', 'strict', 'reveal-local', 'include-private', 'include-experimental', 'include-pending',
+]);
 
 function parseArgv(argv) {
   const opts = {};
@@ -38,12 +47,23 @@ function parseArgv(argv) {
     const raw = arg.slice(2);
     const eq = raw.indexOf('=');
     if (eq >= 0) {
-      opts[raw.slice(0, eq)] = raw.slice(eq + 1);
+      const key = raw.slice(0, eq);
+      const value = raw.slice(eq + 1);
+      if (BOOLEAN_OPTIONS.has(key)) {
+        if (!['true', 'false'].includes(value)) {
+          return { opts, pos, error: `--${key} accepts only true or false.` };
+        }
+        opts[key] = value === 'true';
+      } else {
+        opts[key] = value;
+      }
       continue;
     }
     const key = raw;
-    if (['help', 'human', 'json', 'run', 'secret-stdin', 'force', 'write', 'allow-removals', 'strict', 'reveal-local'].includes(key)) {
-      opts[key] = true;
+    if (BOOLEAN_OPTIONS.has(key)) {
+      const value = argv[i + 1];
+      opts[key] = value !== 'false';
+      if (value === 'true' || value === 'false') i += 1;
       continue;
     }
     const next = argv[i + 1];
@@ -57,7 +77,8 @@ function parseArgv(argv) {
   return { opts, pos };
 }
 
-const { opts, pos } = parseArgv(process.argv.slice(2));
+const { opts, pos, error: argumentError } = parseArgv(process.argv.slice(2));
+if (argumentError) fail('invalid_option_value', argumentError, 'agent-access help');
 
 function write(payload) {
   if (opts.human) {
@@ -135,10 +156,10 @@ function normalize(value) {
   return String(value || '').trim().toLowerCase();
 }
 
-function findEntry(registry, name) {
+function findEntries(registry, name) {
   const needle = normalize(name);
-  if (!needle) return null;
-  return registry.entries.find((entry) => {
+  if (!needle) return [];
+  const exact = registry.entries.filter((entry) => {
     const fields = [
       entry.name,
       entry.command,
@@ -146,7 +167,9 @@ function findEntry(registry, name) {
       ...(entry.targets || []),
     ];
     return fields.some((field) => normalize(field) === needle);
-  }) || registry.entries.find((entry) => {
+  });
+  if (exact.length) return exact;
+  return registry.entries.filter((entry) => {
     const fields = [
       entry.name,
       entry.command,
@@ -154,7 +177,7 @@ function findEntry(registry, name) {
       ...(entry.targets || []),
     ];
     return fields.some((field) => normalize(field).includes(needle));
-  }) || null;
+  });
 }
 
 function executableCandidates(entry) {
@@ -424,17 +447,14 @@ function redactAuthObject(value) {
   if (Array.isArray(value)) return value.map(redactAuthObject);
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-      if (/^code$/i.test(key) && typeof item === 'string' && /^[A-Z][A-Z0-9_.:-]{1,80}$/i.test(item) && /[_.:-]/.test(item)) {
-        return [key, item];
-      }
       if (/^(id|uid|user_id|username|red_id|nickname|name|account|account_id|email|phone|mobile|avatar|image|url)$/i.test(key)) {
-        return [key, (typeof item === 'boolean' || typeof item === 'number' || item == null) ? item : '[REDACTED]'];
+        return [key, item == null ? item : '[REDACTED]'];
+      }
+      if (/password|passwd|secret|cookie|token|session|authorization|verification|api[-_]?key|qrcode|qr|payload|otp|pin/i.test(key) || /^code$/i.test(key)) {
+        return [key, (typeof item === 'boolean' || item == null) ? item : '[REDACTED]'];
       }
       if (/path|file|dir|folder|database|db|profile/i.test(key)) {
         return [key, (typeof item === 'boolean' || typeof item === 'number' || item == null) ? item : redactedPath(String(item))];
-      }
-      if (/password|secret|cookie|token|session|authorization|verification|qrcode|qr|payload|otp|pin/i.test(key) || /^code$/i.test(key)) {
-        return [key, (typeof item === 'boolean' || typeof item === 'number' || item == null) ? item : '[REDACTED]'];
       }
       return [key, redactAuthObject(item)];
     }));
@@ -475,43 +495,37 @@ function sanitizeCommandResult(result) {
   return sanitized;
 }
 
-function delegatedLooksAuthenticated(result) {
-  if (!result?.ok) return false;
-  const text = result.stdout || '';
+function delegatedAuthResult(result) {
+  const outcome = { ok: result?.ok === true, authenticated: null };
+  if (!outcome.ok) return outcome;
   try {
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(result.stdout || '');
+    const envelopes = [parsed, parsed?.data].filter((value) => value && typeof value === 'object');
+    if (envelopes.some((value) => value.ok === false || value.success === false || Boolean(value.error)
+      || ['error', 'failed', 'failure'].includes(normalize(value.status)))) {
+      return { ok: false, authenticated: null, reason: 'target_reported_failure' };
+    }
     const flags = [
       parsed?.data?.authenticated,
       parsed?.authenticated,
       parsed?.data?.logged_in,
       parsed?.logged_in,
-      parsed?.data?.credential_available,
-      parsed?.credential_available,
-    ];
-    for (const flag of flags) {
-      if (flag === true) return true;
-      if (flag === false) return false;
+    ].filter((flag) => typeof flag === 'boolean');
+    for (const value of envelopes) {
+      const status = normalize(value.status);
+      if (['authenticated', 'logged_in'].includes(status)) flags.push(true);
+      if (['anonymous', 'unauthenticated', 'not_authenticated', 'logged_out', 'expired'].includes(status)) flags.push(false);
     }
-    const status = normalize(parsed?.data?.status || parsed?.status);
-    if (['authenticated', 'logged_in', 'credential_available', 'credential_stored'].includes(status)) return true;
-    if (['anonymous', 'unauthenticated', 'not_authenticated', 'logged_out', 'expired'].includes(status)) return false;
-  } catch {
-    if (/(authenticated|logged.?in)\s*[:=]\s*true|credential.*available/i.test(text)) return true;
-  }
-  return false;
+    if (flags.length) {
+      if (!flags.every((flag) => flag === flags[0])) {
+        return { ok: false, authenticated: null, reason: 'conflicting_auth_evidence' };
+      }
+      return { ok: true, authenticated: flags[0] };
+    }
+  } catch {}
+  return outcome;
 }
 
-function localStateLooksAuthenticated(state) {
-  if (!state || typeof state !== 'object') return false;
-  if (state.expires_at) {
-    const expiresAt = Date.parse(state.expires_at);
-    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return false;
-  }
-  if (state.authenticated === true) return true;
-  if (state.authenticated === false) return false;
-  const status = normalize(state.status);
-  return ['authenticated', 'logged_in', 'credential_available', 'credential_stored'].includes(status);
-}
 
 function methodCommandKey(method) {
   if (method === 'qr') return 'login_qr';
@@ -567,6 +581,8 @@ function publicEntry(entry) {
     targets: entry.targets || [],
     command: entry.command,
     command_available: availability.some((item) => item.available),
+    discovery_only: entry.discovery_only === true,
+    owner_refs: entry.owner_refs || [],
     read_write: entry.read_write,
     ...(entry.write_policy ? { write_policy: entry.write_policy } : {}),
     source_status: entry.source_status || 'unknown',
@@ -966,95 +982,20 @@ function cmdAuditOverlay() {
   process.exit(hardFindings.length === 0 ? 0 : 1);
 }
 
-function readAuthState() {
-  return readJson(AUTH_STATE_PATH, { version: '0.1.0', updated_at: null, targets: {} });
-}
 
-function writeAuthState(state) {
-  state.updated_at = NOW();
-  writeJson(AUTH_STATE_PATH, state);
-}
 
 function profileName() {
   return String(opts.profile || 'default');
 }
 
-function targetState(state, target, profile = profileName()) {
-  return state.targets?.[target]?.profiles?.[profile] || null;
-}
 
-function setTargetState(state, target, profile, value) {
-  state.targets[target] ||= { profiles: {} };
-  state.targets[target].profiles[profile] = value;
-}
 
-function deleteTargetState(state, target, profile = profileName()) {
-  if (state.targets?.[target]?.profiles) {
-    delete state.targets[target].profiles[profile];
-    if (Object.keys(state.targets[target].profiles).length === 0) delete state.targets[target];
-  }
-}
 
-function maskValue(value) {
-  const text = String(value || '');
-  if (!text) return null;
-  if (text.length <= 4) return '*'.repeat(text.length);
-  return `${text.slice(0, 2)}***${text.slice(-2)}`;
-}
 
-function serviceName(target, profile = profileName()) {
-  return `agent-access:${target}:${profile}`;
-}
 
-function keychainAvailable() {
-  return os.platform() === 'darwin' && Boolean(which('security'));
-}
 
-function storeSecretInKeychain(target, profile, account, secret) {
-  void target;
-  void profile;
-  void account;
-  void secret;
-  return {
-    ok: false,
-    error: 'secret_store_adapter_missing',
-    next_action: 'Use a target-specific auth adapter or a user-approved secret store. Agent Access core does not write secrets directly.',
-  };
-}
 
-function deleteSecretFromKeychain(target, profile = profileName()) {
-  if (!keychainAvailable()) {
-    return { ok: false, error: 'macos_security_command_unavailable' };
-  }
-  const result = spawnSync('security', [
-    'delete-generic-password',
-    '-s', serviceName(target, profile),
-  ], { encoding: 'utf8', timeout: 10000 });
-  if (result.status !== 0) {
-    const text = (result.stderr || result.stdout || '').trim();
-    if (/could not be found|not be found/i.test(text)) return { ok: true, deleted: false };
-    return { ok: false, error: text || 'keychain_delete_failed' };
-  }
-  return { ok: true, deleted: true };
-}
 
-async function readSecretInput() {
-  if (opts.secret) {
-    fail(
-      'unsafe_secret_argument',
-      'Do not pass secrets on argv. Use --secret-stdin or AGENT_ACCESS_SECRET.',
-      'agent-access auth login TARGET --method password --account ACCOUNT --secret-stdin',
-    );
-  }
-  if (process.env.AGENT_ACCESS_SECRET) return process.env.AGENT_ACCESS_SECRET;
-  if (!opts['secret-stdin']) return null;
-  return await new Promise((resolve) => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => { data += chunk; });
-    process.stdin.on('end', () => resolve(data.replace(/\r?\n$/, '')));
-  });
-}
 
 function help() {
   return `Agent Access
@@ -1066,7 +1007,7 @@ Usage:
   agent-access install NAME [--run]
   agent-access update NAME [--run]
   agent-access doctor [NAME] [--run]
-  agent-access contract --target NAME_OR_URL --task TASK
+  agent-access contract --target NAME_OR_URL
   agent-access verify NAME [--run]
   agent-access build-manifest [--write] [--registry FILE --output FILE] [--allow-removals]
   agent-access check-manifest [--registry FILE] [--baseline FILE|none]
@@ -1089,10 +1030,31 @@ Usage:
 JSON is the default output contract. Use --human only for ad hoc reading.`;
 }
 
+function isNonDefaultEntry(entry) {
+  return entry.visibility === 'local-private' || entry.quality?.level === 'local-private';
+}
+
+function exactRouteNameMatch(entry, target) {
+  const needle = normalize(target);
+  if (!needle) return false;
+  return [entry.name, entry.command, ...(entry.aliases || []), ...(entry.targets || [])]
+    .filter(Boolean)
+    .some((value) => normalize(value) === needle);
+}
+
+function shouldExposeEntry(entry, query = '') {
+  if (!isNonDefaultEntry(entry)) return true;
+  if (entry.visibility === 'local-private' && opts['include-private']) return true;
+  if ((entry.quality?.level === 'experimental-fallback') && opts['include-experimental']) return true;
+  if ((entry.quality?.level === 'source-pending' || entry.source_status === 'source-pending' || entry.install?.type === 'source-pending') && opts['include-pending']) return true;
+  return exactRouteNameMatch(entry, query);
+}
+
 function cmdList(registry) {
   const query = opts.target || opts.query;
   const entries = registry.entries
     .filter((entry) => {
+      if (!shouldExposeEntry(entry, query)) return false;
       if (!query) return true;
       const fields = [entry.name, entry.command, ...(entry.aliases || []), ...(entry.targets || [])];
       return fields.some((field) => normalize(field).includes(normalize(query)));
@@ -1110,10 +1072,51 @@ function cmdList(registry) {
   });
 }
 
-function requireEntry(registry, name) {
-  const entry = findEntry(registry, name);
+function requireEntry(registry, name, unique = false) {
+  const matches = findEntries(registry, name);
+  const entry = matches[0];
   if (!entry) {
     fail('unknown_target', `No registry entry matched: ${name}`, 'agent-access list');
+  }
+  if (unique && matches.length !== 1) {
+    fail('ambiguous_target', 'Execution requires a unique route name.', 'agent-access info NAME', {
+      candidates: matches.map((candidate) => candidate.name),
+    });
+  }
+  return entry;
+}
+
+function ownerAction(entry) {
+  return entry.owner_refs?.length
+    ? `Use the route owner documented in owner_refs for ${entry.name}.`
+    : `Use agent-access info ${entry.name} and the target CLI's own documentation.`;
+}
+
+function entryForAction(registry, name, execute = opts.run === true) {
+  const entry = requireEntry(registry, name, execute);
+  if (execute && entry.discovery_only === true) {
+    fail('discovery_only', `${entry.name} is registered for discovery only.`, ownerAction(entry), {
+      target: entry.name,
+      owner_refs: entry.owner_refs || [],
+    });
+  }
+  // Pins belong to the owning tool. Never silently replace one with a PATH wrapper.
+  if (execute && (entry.approved_path || entry.install?.approved_path)) {
+    fail('approved_path_requires_owner', 'This route declares a pinned executable; use its owner to resolve and verify it.', ownerAction(entry), {
+      target: entry.name,
+      owner_refs: entry.owner_refs || [],
+    });
+  }
+  return entry;
+}
+
+function authEntry(registry, name) {
+  const entry = entryForAction(registry, name);
+  if (opts.run && profileName() !== 'default') {
+    fail('auth_profile_requires_owner', 'Agent Access does not map profiles to target CLI accounts.', ownerAction(entry), {
+      target: entry.name,
+      owner_refs: entry.owner_refs || [],
+    });
   }
   return entry;
 }
@@ -1124,6 +1127,8 @@ function cmdInfo(registry, name) {
     ok: true,
     command: 'info',
     entry: infoEntry(entry),
+    owner_refs: entry.owner_refs || [],
+    discovery_only: entry.discovery_only === true,
     availability: commandAvailability(entry),
     auth_commands: entry.auth?.commands || {},
     references: {
@@ -1179,7 +1184,7 @@ function runEntryCommand(entry, command, extraArgs = [], options = {}) {
 }
 
 function cmdInstall(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = entryForAction(registry, name);
   const install = entry.install || null;
   const contract = installContract(entry);
   if (contract.bundled) {
@@ -1277,7 +1282,7 @@ function cmdInstall(registry, name) {
 }
 
 function cmdUpdate(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = entryForAction(registry, name);
   const update = entry.update || null;
   const contract = installContract(entry);
   if (contract.bundled) {
@@ -1365,7 +1370,7 @@ function cmdUpdate(registry, name) {
 }
 
 function cmdRun(registry, name, args = []) {
-  const entry = requireEntry(registry, name);
+  const entry = entryForAction(registry, name, true);
   if (hasBundle(entry)) {
     const result = runBundledCommand(entry, args);
     if (!result.ran) {
@@ -1384,7 +1389,7 @@ function cmdRun(registry, name, args = []) {
     }
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
-    process.exit(result.status || 0);
+    process.exit(Number.isInteger(result.status) ? result.status : 1);
   }
   const external = runnableCommand([entry.command]);
   if (!external) {
@@ -1399,7 +1404,7 @@ function cmdRun(registry, name, args = []) {
     stdio: 'inherit',
     timeout: Number(opts.timeout || 120000),
   });
-  process.exit(result.status || 0);
+  process.exit(Number.isInteger(result.status) ? result.status : 1);
 }
 
 function runDoctor(entry) {
@@ -1453,14 +1458,22 @@ function cmdDoctor(registry, name) {
     });
     return;
   }
-  const entry = requireEntry(registry, name);
+  const entry = entryForAction(registry, name);
   const doctorRun = opts.run ? runDoctor(entry) : {
     ran: false,
     reason: 'pass --run to execute target doctor command',
     command: entry.doctor || null,
   };
+  const ok = !opts.run || doctorRun.ok === true;
+  const nextAction = !opts.run
+    ? `agent-access doctor ${entry.name} --run`
+    : ok
+      ? null
+      : doctorRun.reason === 'doctor_command_missing'
+        ? `agent-access install ${entry.name}`
+        : `agent-access info ${entry.name}`;
   write({
-    ok: true,
+    ok,
     command: 'doctor',
     entry: publicEntry(entry),
     availability: commandAvailability(entry),
@@ -1468,11 +1481,13 @@ function cmdDoctor(registry, name) {
       required_for: entry.auth?.required_for || [],
       methods: entry.auth?.methods || [],
       broker: entry.auth?.broker || 'unknown',
-      state: redactAuthObject(targetState(readAuthState(), entry.name)),
+      state_source: 'target_cli',
+      owner_refs: entry.owner_refs || [],
     },
     doctor_run: doctorRun,
+    next_action: nextAction,
   });
-  if (opts.run && !doctorRun.ok) process.exit(1);
+  if (!ok) process.exit(1);
 }
 
 function looksLikeUrl(value) {
@@ -1515,7 +1530,7 @@ function scoreEntryForTarget(entry, target) {
     }
     if (domainLikeTarget) {
       const fieldHost = hostnameFromTarget(text) || text;
-      if (fieldHost.includes('.') && (host === fieldHost || host.endsWith(`.${fieldHost}`) || fieldHost.endsWith(`.${host}`))) {
+      if (fieldHost.includes('.') && (host === fieldHost || host.endsWith(`.${fieldHost}`))) {
         score = Math.max(score, 90);
       }
       continue;
@@ -1529,6 +1544,7 @@ function scoreEntryForTarget(entry, target) {
 
 function rankedEntries(registry, target) {
   return registry.entries
+    .filter((entry) => shouldExposeEntry(entry, target))
     .map((entry) => ({ entry, score: scoreEntryForTarget(entry, target) }))
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
@@ -1544,84 +1560,41 @@ function sourceTierForEntry(entry) {
 
 function cmdContract(registry) {
   const target = String(opts.target || pos[1] || '').trim();
-  const task = String(opts.task || opts.goal || '').trim();
   if (!target) {
-    fail('target_required', 'contract requires --target NAME_OR_URL.', 'agent-access contract --target xhs --task "read note comments"');
+    fail('target_required', 'contract requires --target NAME_OR_URL.', 'agent-access contract --target xhs');
   }
   const ranked = rankedEntries(registry, target);
-  const selected = ranked[0]?.entry || null;
-  const targetHost = hostnameFromTarget(target);
-  const targetLooksUrl = looksLikeUrl(target);
-  const writeIntent = /\b(post|publish|send|delete|remove|upload|comment|reply|follow|unfollow|rate|mark|buy|order|pay|trade|control|turn\s+on|turn\s+off|apply)\b/i.test(task);
-  const selectedSurface = selected
+  const matched = ranked[0]?.score >= 90 ? ranked[0].entry : null;
+  const registryMatch = matched
     ? {
-      kind: 'registered-cli',
-      entry: publicEntry(selected),
-      availability: commandAvailability(selected),
-      source: sourceTierForEntry(selected),
-      verify: selected.verify || null,
+      entry: publicEntry(matched),
+      availability: commandAvailability(matched),
+      source: sourceTierForEntry(matched),
+      verify: matched.verify || null,
     }
-    : {
-      kind: targetLooksUrl ? 'unregistered-url' : 'unregistered-target',
-      source: null,
-    };
-  const rejectedSurfaces = [];
-  if (!selected) {
-    rejectedSurfaces.push({
-      surface: 'registered-cli',
-      reason: 'No registry entry matched target.',
-    });
-  }
-  if (targetLooksUrl && !selected) {
-    rejectedSurfaces.push({
-      surface: 'browser-first',
-      reason: 'Browser fallback is not first choice; inspect public/API/fetch route before CDP unless the page is session-bound or dynamic.',
-    });
-  }
-  const nextProbe = selected
-    ? `agent-access info ${selected.name} && agent-access doctor ${selected.name}${opts.run ? ' --run' : ''}`
-    : (targetLooksUrl
-      ? `Try primary source/API/fetch for ${targetHost || target}; enter Edge CDP only if CLI/API/fetch cannot cover the task.`
-      : 'agent-access list --target QUERY');
+    : null;
+  const authBoundary = matched
+    ? {
+      methods: matched.auth?.methods || [],
+      broker: matched.auth?.broker || 'unknown',
+      local_state_only: matched.auth?.local_state_only ?? null,
+    }
+    : null;
+  const writeBoundary = matched
+    ? {
+      read_write: matched.read_write || null,
+      write_policy: matched.write_policy || null,
+    }
+    : null;
   write({
     ok: true,
     command: 'contract',
-    goal: task || null,
     target,
-    target_host: targetHost,
-    selected_surface: selectedSurface,
-    rejected_surfaces: rejectedSurfaces,
-    primary_sources_required: true,
-    auth_boundary: selected
-      ? {
-        methods: selected.auth?.methods || [],
-        planned_methods: selected.auth?.planned_methods || [],
-        broker: selected.auth?.broker || 'unknown',
-        local_state_only: Boolean(selected.auth?.local_state_only),
-      }
-      : {
-        methods: [],
-        broker: 'unknown',
-        guidance: 'Do not ask for login until target data/action is actually blocked and login is likely to unblock it.',
-      },
-    write_boundary: selected
-      ? {
-        read_write: selected.read_write || null,
-        write_intent_detected: writeIntent,
-        write_policy: selected.write_policy || null,
-        requires_user_approval: writeIntent || ['write-capable', 'external-action'].includes(selected.read_write),
-      }
-      : {
-        write_intent_detected: writeIntent,
-        requires_user_approval: writeIntent,
-      },
-    site_pattern_refs: selected ? sitePatternRefs(selected).map(relPath) : [],
-    next_probe: nextProbe,
-    references: [
-      relPath(path.join(ROOT, 'references', 'tool-routing.md')),
-      relPath(path.join(ROOT, 'references', 'source-contracts.md')),
-      relPath(path.join(ROOT, 'references', 'cli-generation.md')),
-    ],
+    registry_match: registryMatch,
+    selected_surface: registryMatch ? { kind: 'registered-cli', ...registryMatch } : { kind: 'unregistered-target', source: null },
+    auth_boundary: authBoundary,
+    write_boundary: writeBoundary,
+    site_pattern_refs: matched ? sitePatternRefs(matched).map(relPath) : [],
   });
 }
 
@@ -1696,11 +1669,18 @@ function normalizeProbe(probe, index = 0) {
   if (!probe || typeof probe !== 'object') return null;
   const command = Array.isArray(probe.command) ? probe.command : null;
   if (!command || command.length === 0) return null;
+  const name = probe.name || `probe-${index + 1}`;
+  const covers = Array.isArray(probe.covers)
+    ? [...new Set(probe.covers.filter((step) => typeof step === 'string'))]
+    : VERIFY_FLOW_STEPS.has(name)
+      ? [name]
+      : [];
   return {
-    name: probe.name || `probe-${index + 1}`,
+    name,
     kind: probe.kind || 'command',
     command,
-    safe: probe.safe !== false,
+    covers,
+    safe: probe.safe === true,
     requires_auth: probe.requires_auth === true,
     success_criteria: probe.success_criteria || {},
     last_verified_at: probe.last_verified_at || null,
@@ -1715,29 +1695,31 @@ function runProbe(probe, entry = null) {
       ok: false,
       reason: 'probe_not_marked_safe',
       command: probe.command,
+      covers: probe.covers,
     };
   }
   if (!opts.run) {
     return {
       name: probe.name,
       ran: false,
-      ok: true,
+      ok: null,
       reason: 'pass --run to execute safe probe',
       command: probe.command,
+      covers: probe.covers,
       success_criteria: probe.success_criteria,
     };
   }
-  const canUseBundle = entry && hasBundle(entry) && normalize(probe.command[0]) === normalize(entry.command);
-  const result = sanitizeCommandResult(canUseBundle
-    ? runBundledCommand(entry, probe.command.slice(1))
-    : runCommand(probe.command));
-  const criteria = successCriteriaMet(result, probe.success_criteria);
+  const rawResult = entry ? runEntryCommand(entry, probe.command) : runCommand(probe.command);
+  const criteria = successCriteriaMet(rawResult, probe.success_criteria);
+  const result = sanitizeCommandResult(rawResult);
   const explicitExitCode = probe.success_criteria && probe.success_criteria.exit_code !== undefined;
   return {
     name: probe.name,
     ran: result.ran,
     ok: explicitExitCode ? criteria.ok : (result.ok && criteria.ok),
+    reason: result.reason || null,
     command: result.command,
+    covers: probe.covers,
     status: result.status,
     signal: result.signal,
     stdout: result.stdout,
@@ -1756,7 +1738,7 @@ function localVerifySpec(targetName) {
 }
 
 function cmdVerify(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = entryForAction(registry, name);
   const registryProbes = (entry.quality?.probes || entry.verify?.probes || [])
     .map(normalizeProbe)
     .filter(Boolean);
@@ -1773,12 +1755,33 @@ function cmdVerify(registry, name) {
       verify_contract: entry.verify || null,
       local_spec_path: redactedPath(specPath),
       results: [],
-      next_action: `Create ${redactedPath(specPath)} with {"probes":[{"name":"help","command":["${entry.command || entry.name}","--help"],"safe":true}]}, or add quality.probes to registry.json.`,
+      next_action: `No registered probe is available. Check agent-access info ${entry.name} for existing evidence and limits. If probe development is part of the task, add relevant safe probes to ${redactedPath(specPath)} or quality.probes; a help-only smoke check does not prove the route works.`,
     });
     process.exit(1);
   }
   const results = probes.map((probe) => runProbe(probe, entry));
-  const ok = results.every((result) => result.ok);
+  const executionOk = opts.run
+    ? results.every((result) => result.ran === true && result.ok === true)
+    : null;
+  const ok = opts.run ? executionOk : probes.every((probe) => probe.safe);
+  const requiredFlow = Array.isArray(entry.verify?.required_flow)
+    ? entry.verify.required_flow
+    : [];
+  const coveredFlow = [...new Set(results
+    .filter((result) => result.ran === true && result.ok === true)
+    .flatMap((result) => result.covers))]
+    .filter((step) => requiredFlow.includes(step));
+  const missingFlow = requiredFlow.filter((step) => !coveredFlow.includes(step));
+  const requiredFlowComplete = requiredFlow.length > 0 && missingFlow.length === 0;
+  const promotionReady = (
+    executionOk === true
+    && requiredFlowComplete
+    && Boolean(entry.quality?.level)
+    && !NON_PROMOTED_LEVELS.has(entry.quality?.level || '')
+  );
+  const missingCommand = results.some(
+    (result) => result.ran === false && result.reason === 'command_missing',
+  );
   write({
     ok,
     command: 'verify',
@@ -1787,8 +1790,23 @@ function cmdVerify(registry, name) {
     verify_contract: entry.verify || null,
     local_spec_path: redactedPath(specPath),
     probe_count: probes.length,
+    verification_scope: 'registered_safe_probes',
+    probe_execution_ok: executionOk,
+    required_flow_coverage: {
+      complete: requiredFlowComplete,
+      required: requiredFlow,
+      covered: coveredFlow,
+      missing: missingFlow,
+    },
+    promotion_ready: promotionReady,
     results,
-    next_action: opts.run ? null : `agent-access verify ${entry.name} --run`,
+    next_action: !opts.run
+      ? `agent-access verify ${entry.name} --run`
+      : ok
+        ? null
+        : missingCommand
+          ? `agent-access install ${entry.name}`
+          : `agent-access info ${entry.name}`,
   });
   process.exit(ok ? 0 : 1);
 }
@@ -2262,64 +2280,75 @@ function cmdValidateContracts(registry) {
 }
 
 function authStatus(registry, name) {
-  const state = readAuthState();
   if (!name) {
     write({
       ok: true,
       command: 'auth status',
-      state_path: redactedPath(AUTH_STATE_PATH),
-      targets: Object.fromEntries(Object.entries(state.targets || {}).map(([target, value]) => [
-        target,
-        { profiles: Object.keys(value.profiles || {}) },
-      ])),
+      state_source: 'target_cli',
       registry_auth: registry.entries.map((entry) => ({
         name: entry.name,
         methods: entry.auth?.methods || [],
         broker: entry.auth?.broker || 'unknown',
+        owner_refs: entry.owner_refs || [],
+        discovery_only: entry.discovery_only === true,
       })),
     });
     return;
   }
-  const entry = requireEntry(registry, name);
+  const entry = authEntry(registry, name);
   const statusCommand = authCommand(entry, 'status');
+  if (opts.run && !statusCommand) {
+    fail('auth_adapter_missing', 'No delegated auth status command is registered.', ownerAction(entry), {
+      target: entry.name, owner_refs: entry.owner_refs || [],
+    });
+  }
   const rawDelegated = statusCommand && opts.run ? runEntryCommand(entry, statusCommand) : null;
+  const authResult = delegatedAuthResult(rawDelegated);
   const delegated = statusCommand
-    ? (opts.run ? sanitizeAuthDelegated(rawDelegated) : {
+    ? (opts.run ? sanitizeAuthDelegated({ ...rawDelegated,
+      ok: authResult.ok,
+      ...(authResult.reason ? { reason: authResult.reason } : {}),
+    }) : {
       ran: false,
       reason: 'pass --run to execute delegated auth status command',
       command: statusCommand,
     })
     : null;
-  const localState = targetState(state, entry.name);
-  const authenticated = localStateLooksAuthenticated(localState) || delegatedLooksAuthenticated(rawDelegated);
+  const authenticated = authResult.authenticated;
+  const ok = opts.run ? authResult.ok : true;
   const loginMethod = preferredLoginMethod(entry);
   write({
-    ok: !rawDelegated || rawDelegated.ok,
+    ok,
     command: 'auth status',
     target: entry.name,
     profile: profileName(),
     supported_methods: entry.auth?.methods || [],
     broker: entry.auth?.broker || 'unknown',
-    state: redactAuthObject(localState),
+    state_source: 'target_cli',
+    owner_refs: entry.owner_refs || [],
+    dry_run: !opts.run,
     authenticated,
     delegated,
-    next_action: authenticated
-      ? null
-      : (loginMethod
-        ? `agent-access auth login ${entry.name} --method ${loginMethod}`
-        : `agent-access auth doctor ${entry.name}`),
+    next_action: !opts.run && statusCommand && !entry.discovery_only
+      ? `agent-access auth status ${entry.name} --run`
+      : authenticated === true
+        ? null
+        : (authenticated === false && loginMethod
+          ? `agent-access auth login ${entry.name} --method ${loginMethod}`
+          : ownerAction(entry)),
   });
+  if (!ok) process.exit(1);
 }
 
 function authSendCode(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = authEntry(registry, name);
   const sendCommand = authCommand(entry, 'send_sms');
   if (!sendCommand) {
     fail(
       'sms_adapter_missing',
       `No SMS send-code adapter is registered for ${entry.name}.`,
       `agent-access auth doctor ${entry.name}`,
-      { supported_methods: entry.auth?.methods || [] },
+      { supported_methods: entry.auth?.methods || [], owner_refs: entry.owner_refs || [] },
     );
   }
   if (!opts.phone) {
@@ -2348,7 +2377,7 @@ function authSendCode(registry, name) {
     });
     return;
   }
-  const delegated = sanitizeAuthDelegated(runEntryCommand(entry, sendCommand, extraArgs, {
+  const delegated = sanitizeAuthDelegated(runCommand(sendCommand, extraArgs, {
     displayCommand: commandWithDisplayArgs(sendCommand, extraArgs, displayArgs),
   }));
   write({
@@ -2365,7 +2394,12 @@ function authSendCode(registry, name) {
 }
 
 async function authLogin(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = authEntry(registry, name);
+  if (opts.secret) {
+    fail('unsafe_secret_argument', 'Do not pass credentials on argv. Use the target CLI credential entrypoint.', ownerAction(entry), {
+      owner_refs: entry.owner_refs || [],
+    });
+  }
   const method = String(opts.method || '').trim();
   if (!method) {
     const loginMethod = preferredLoginMethod(entry);
@@ -2376,30 +2410,18 @@ async function authLogin(registry, name) {
     );
   }
   const supported = entry.auth?.methods || [];
-  if (supported.length && !supported.includes(method)) {
-    fail('unsupported_auth_method', `${entry.name} does not declare auth method: ${method}`, `agent-access info ${entry.name}`, { supported_methods: supported });
+  if (!supported.includes(method)) {
+    fail('unsupported_auth_method', `${entry.name} does not declare active auth method: ${method}`, `agent-access auth doctor ${entry.name}`, {
+      supported_methods: supported,
+      owner_refs: entry.owner_refs || [],
+    });
   }
 
   const delegatedCommand = authCommand(entry, methodCommandKey(method));
   if (delegatedCommand) {
     if (method === 'cookie-import') {
-      if (opts.run && opts['secret-stdin']) {
-        const delegated = sanitizeAuthDelegated(runEntryCommand(entry, delegatedCommand, [], {
-          displayCommand: [...delegatedCommand, '< REDACTED_COOKIE_FILE'],
-        }));
-        write({
-          ok: delegated.ok,
-          command: 'auth login',
-          target: entry.name,
-          profile: profileName(),
-          method,
-          delegated,
-          next_action: delegated.ok ? `agent-access auth status ${entry.name} --run` : `agent-access auth doctor ${entry.name}`,
-        });
-        process.exit(delegated.ok ? 0 : 1);
-      }
       write({
-        ok: !opts.run,
+        ok: true,
         command: 'auth login',
         target: entry.name,
         profile: profileName(),
@@ -2409,9 +2431,8 @@ async function authLogin(registry, name) {
           reason: 'cookie import requires secret stdin; Agent Access will not echo or collect cookies',
           command: [...delegatedCommand, '< cookies.json'],
         },
-        next_action: `agent-access auth login ${entry.name} --method cookie-import --secret-stdin --run < REDACTED_COOKIE_FILE`,
+        next_action: `${delegatedCommand.join(' ')} < REDACTED_COOKIE_FILE`,
       });
-      if (opts.run) process.exit(1);
       return;
     }
     const displayArgs = [];
@@ -2449,7 +2470,7 @@ async function authLogin(registry, name) {
       extraArgs.push(opts.phone, opts.code);
       runDisplayArgs.push(...displaySensitiveArgs(extraArgs));
     }
-    const delegated = sanitizeAuthDelegated(runEntryCommand(entry, delegatedCommand, extraArgs, {
+    const delegated = sanitizeAuthDelegated(runCommand(delegatedCommand, extraArgs, {
       displayCommand: commandWithDisplayArgs(delegatedCommand, extraArgs, runDisplayArgs),
     }));
     write({
@@ -2464,106 +2485,46 @@ async function authLogin(registry, name) {
     process.exit(delegated.ok ? 0 : 1);
   }
 
-  if (['password', 'api-key'].includes(method)) {
-    const account = String(opts.account || opts.profile || 'default');
-    const secret = await readSecretInput();
-    if (!secret) {
-      fail(
-        'secret_required',
-        `${method} login requires a secret from stdin or AGENT_ACCESS_SECRET.`,
-        `agent-access auth login ${entry.name} --method ${method} --account ACCOUNT --secret-stdin`,
-      );
-    }
-    const stored = storeSecretInKeychain(entry.name, profileName(), account, secret);
-    if (!stored.ok) {
-      fail('secret_store_failed', 'Could not store secret in OS keychain.', null, stored);
-    }
-    const state = readAuthState();
-    setTargetState(state, entry.name, profileName(), {
-      target: entry.name,
-      profile: profileName(),
-      method,
-      status: 'credential_stored',
-      account_label: opts['account-label'] || maskValue(account),
-      secret_ref: stored.ref,
-      last_verified_at: null,
-      updated_at: NOW(),
-      expires_at: null,
-      refresh_supported: false,
-      next_action: `${entry.command || entry.name} auth doctor || agent-access auth doctor ${entry.name}`,
-    });
-    writeAuthState(state);
-    write({
-      ok: true,
-      command: 'auth login',
-      target: entry.name,
-      profile: profileName(),
-      method,
-      status: 'credential_stored',
-      secret_ref: stored.ref,
-      next_action: `${entry.command || entry.name} auth doctor || agent-access auth doctor ${entry.name}`,
-    });
-    return;
-  }
-
   fail(
     'auth_adapter_missing',
-    `Agent Access core has no ${method} adapter for ${entry.name} yet. This should live in the companion CLI or a target-specific adapter.`,
-    `${entry.command || entry.name} auth login --method ${method} || implement the adapter and register it in registry.json`,
+    `No delegated ${method} adapter is registered for ${entry.name}. Credentials are managed by the target CLI.`,
+    ownerAction(entry),
     {
       target: entry.name,
       method,
       supported_methods: supported,
+      owner_refs: entry.owner_refs || [],
       reference: relPath(path.join(ROOT, 'references', 'auth-sessions.md')),
     },
   );
 }
 
 function authRefresh(registry, name) {
-  const entry = requireEntry(registry, name);
-  const state = readAuthState();
-  const current = targetState(state, entry.name);
-  if (!current) {
-    const loginMethod = preferredLoginMethod(entry);
-    fail(
-      'auth_state_missing',
-      `No auth state for ${entry.name}.`,
-      loginMethod ? `agent-access auth login ${entry.name} --method ${loginMethod}` : `agent-access auth doctor ${entry.name}`,
-    );
-  }
+  const entry = authEntry(registry, name);
   fail(
-    'refresh_adapter_missing',
-    `No refresh adapter is registered for ${entry.name}.`,
-    `${entry.command || entry.name} auth refresh || add an Agent Access auth adapter`,
-    { state: redactAuthObject(current) },
+    'auth_owner_required',
+    'Session refresh is managed by the target CLI. Agent Access does not maintain authentication state.',
+    ownerAction(entry),
+    { target: entry.name, owner_refs: entry.owner_refs || [] },
   );
 }
 
 function authForget(registry, name) {
-  const entry = requireEntry(registry, name);
-  const state = readAuthState();
-  const current = targetState(state, entry.name);
-  const keychain = deleteSecretFromKeychain(entry.name);
-  deleteTargetState(state, entry.name);
-  writeAuthState(state);
-  write({
-    ok: true,
-    command: 'auth forget',
-    target: entry.name,
-    profile: profileName(),
-    had_state: Boolean(current),
-    keychain,
-  });
+  const entry = authEntry(registry, name);
+  fail(
+    'auth_owner_required',
+    'Credential deletion is managed by the target CLI. No credentials or legacy state were deleted.',
+    ownerAction(entry),
+    { target: entry.name, owner_refs: entry.owner_refs || [] },
+  );
 }
 
 function authDoctor(registry, name) {
-  const entry = requireEntry(registry, name);
+  const entry = authEntry(registry, name);
   const loginMethod = preferredLoginMethod(entry);
   const nextActions = [];
   if (loginMethod) nextActions.push(`agent-access auth login ${entry.name} --method ${loginMethod}`);
-  if (entry.auth?.broker === 'planned') {
-    nextActions.push('Auth broker is planned for this target; use the target CLI docs or implement/register an adapter before relying on Agent Access auth.');
-  }
+  nextActions.push(ownerAction(entry));
   if (entry.auth?.commands?.status) nextActions.push(entry.auth.commands.status.join(' '));
   if (entry.doctor && runnableCommand(entry.doctor)) nextActions.push(entry.doctor.join(' '));
   write({
@@ -2571,12 +2532,11 @@ function authDoctor(registry, name) {
     command: 'auth doctor',
     target: entry.name,
     profile: profileName(),
-    keychain_available: keychainAvailable(),
     supported_methods: entry.auth?.methods || [],
     broker: entry.auth?.broker || 'unknown',
     delegated_commands: entry.auth?.commands || {},
-    state_path: redactedPath(AUTH_STATE_PATH),
-    state: redactAuthObject(targetState(readAuthState(), entry.name)),
+    state_source: 'target_cli',
+    owner_refs: entry.owner_refs || [],
     next_actions: nextActions,
   });
 }
@@ -2634,13 +2594,12 @@ function contributionsList() {
 }
 
 function contributionsNew() {
-  const type = String(opts.type || '').trim();
-  const target = String(opts.target || '').trim();
+  const type = redactString(String(opts.type || '').trim());
+  const target = redactString(String(opts.target || '').trim());
   const summary = String(opts.summary || '').trim();
   if (!type || !target || !summary) {
     fail('draft_fields_required', 'Need --type, --target, and --summary.', 'agent-access contributions new --type cli-friction --target xhs --summary "..."');
   }
-  ensureDir(CONTRIBUTIONS_DIR);
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
   const filePath = path.join(CONTRIBUTIONS_DIR, `${stamp}-${safeSlug(type)}-${safeSlug(target)}.json`);
   const draft = {
@@ -2660,11 +2619,19 @@ function contributionsNew() {
     privacy_review: {
       redacted: false,
       user_confirmed_for_submit: false,
-      notes: 'Local draft only. Scrub and ask the user before any upload.',
+      notes: 'Local draft only. Scrub before sharing; external publication requires applicable explicit user authorization, including authorization already granted.',
     },
   };
-  writeJson(filePath, draft);
-  write({ ok: true, command: 'contributions new', draft: deepRedact(draft) });
+  const sanitizedDraft = deepRedact(draft);
+  const residual = residualPrivacyFindings(sanitizedDraft);
+  if (residual.length) {
+    fail('draft_privacy_review_required', 'Draft still contains private data after automatic redaction; nothing was saved.',
+      'Remove private details before creating the draft.', { residual_findings: residual });
+  }
+  sanitizedDraft.privacy_review.redacted = true;
+  sanitizedDraft.privacy_review.redaction_status = 'automatic';
+  writeJson(filePath, sanitizedDraft);
+  write({ ok: true, command: 'contributions new', draft: sanitizedDraft });
 }
 
 function contributionsShow(id) {
@@ -2692,7 +2659,7 @@ function redactString(value) {
     .replace(/(["']?(?:authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|session|password|passwd|secret|verification|otp|pin|user[_-]?id|account[_-]?id|username|account|code)["']?\s*:\s*)["'][^"']+["']/gi, '$1"[REDACTED]"')
     .replace(/(["']?(?:authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|session|password|passwd|secret|verification|otp|pin|user[_-]?id|account[_-]?id|username|account|code)["']?\s*:\s*)[A-Za-z0-9._~+/=-]{4,}/gi, '$1[REDACTED]')
     .replace(/(authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|session|password|passwd|secret|verification|otp|pin|user[_-]?id|account[_-]?id|username|account|code)[=:]\s*[^&\s"']+/gi, '$1=[REDACTED]')
-    .replace(/\b(authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|session|password|passwd|secret|verification|otp|pin|user[_-]?id|account[_-]?id|username|account|code)\b[ \t]+["']?[A-Za-z0-9._~+/=-]{8,}["']?/gi, '$1 [REDACTED]')
+    .replace(/\b(authorization|cookie|set-cookie|x-api-key|api[-_]?key|token|session|password|passwd|secret|verification|otp|pin|user[_-]?id|account[_-]?id|username|account|code)\b\s+["']?[A-Za-z0-9._~+/=-]{8,}["']?/gi, '$1 [REDACTED]')
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
     .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
     .replace(/\b(phone|mobile|tel|telephone)\b\s*[:=]?\s*\+?\d[\d -]{7,}\d/gi, '$1 [REDACTED_PHONE]')
@@ -2707,7 +2674,7 @@ function deepRedact(value) {
   if (Array.isArray(value)) return value.map(deepRedact);
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-      if (/password|secret|cookie|token|session|authorization|verification|phone|email|qr|otp|pin/i.test(key) || /^(code|user_id|uid|account|account_id|username)$/i.test(key)) {
+      if (/password|secret|cookie|token|session|authorization|verification|api[-_]?key|phone|email|qr|otp|pin/i.test(key) || /^(code|user_id|uid|account|account_id|username)$/i.test(key)) {
         return [key, '[REDACTED]'];
       }
       return [key, deepRedact(item)];
@@ -2758,10 +2725,10 @@ function contributionsSubmit(id) {
   const filePath = findDraft(id);
   if (!filePath) fail('draft_not_found', `No contribution draft matched: ${id}`, 'agent-access contributions list');
   fail(
-    'explicit_confirmation_required',
-    'Agent Access never uploads contribution drafts automatically.',
-    `Review and scrub ${redactedPath(filePath)}, then ask the user before opening a PR or producing a patch.`,
-    { draft_path: redactedPath(filePath) },
+    'contribution_submit_not_implemented',
+    'Contribution upload transport is not implemented in this CLI.',
+    `Use README.md maintenance guidance and the project's publishing tool after reviewing ${redactedPath(filePath)}.`,
+    { draft_path: redactedPath(filePath), owner_refs: ['README.md', 'references/contribution-flow.md'] },
   );
 }
 

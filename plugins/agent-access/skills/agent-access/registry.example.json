@@ -1,6 +1,6 @@
 {
-  "version": "0.2.4",
-  "updated_at": "2026-06-17",
+  "version": "0.2.5",
+  "updated_at": "2026-09-10",
   "architecture": {
     "core": "Agent Access is a thin Codex plugin and registry. It does not bundle user sessions, cookies, tokens, private browser data, or local CLI binaries.",
     "session_boundary": "Each companion CLI owns its local auth/session store on the user machine. Registry entries may describe login/update commands, but never contain credentials.",

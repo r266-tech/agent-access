@@ -1,71 +1,40 @@
 # Auth And Session Reference
 
-Read this for login, refresh, session reuse, QR/SMS/OAuth/password/API-key flows, or auth failure diagnostics.
+Use this for authentication diagnosis or a registered delegated login operation.
+The target CLI, browser, or specialized skill owns the session. Ordinary reads
+do not require a separate authentication check first.
 
-## Public Flow, Private State
+## Registered commands
 
-Agent Access may publish login methods, setup steps, and delegated commands. It must never publish or collect user sessions.
-
-Keep these local to each user's machine:
-
-- cookies, tokens, API keys, passwords, verification codes, QR payloads;
-- browser profile data and localStorage;
-- OS keychain items and encrypted stores;
-- local app databases and cache files;
-- account ids, usernames, phone numbers, emails, nicknames, avatars, and private URLs.
-
-The registry can say "this route supports QR/SMS/browser-session/cookie-import". It cannot contain anyone's QR code, cookie, token, browser dump, or account identifier.
-
-## Goals
-
-- First use should guide the user through login.
-- Existing sessions should be reusable.
-- Expiry and refresh should be detectable.
-- Multi-account/profile use should be explicit.
-- Credentials must stay local and out of prompts, logs, public repos, and contribution drafts.
-
-## Broker Shape
+Inspect `agent-access info TARGET` for `owner_refs` and `auth`. Only
+registered methods with delegated commands can run here. A `discovery_only`
+route hands operations to its owner.
 
 ```bash
-agent-access auth status
-agent-access auth status <name>
-agent-access auth login <name> --method qr
-agent-access auth login <name> --method sms --phone <phone>
-agent-access auth login <name> --method browser-session
-agent-access auth login <name> --method password --account <account> --secret-stdin
-agent-access auth refresh <name>
-agent-access auth forget <name>
-agent-access auth doctor <name>
+agent-access auth status TARGET
+agent-access auth status TARGET --run
+agent-access auth doctor TARGET
 ```
 
-Delegated login commands should be dry-run by default. Use `--run` only when the user intends to perform the login action. Passwords, API keys, cookies, and verification codes must not be passed on argv.
+`status` previews the delegated command with `authenticated: null`.
+`--run` queries the target. Only an explicit target login result establishes
+`true` or `false`; credential availability, historical records, and a zero
+exit code alone do not. A failed query returns an error.
 
-## Credential Storage
+For an implemented method, `auth login TARGET --method METHOD` previews its
+delegated command; `--run` executes it. `auth send-code` also requires a
+registered delegation. Use the target's actual account selection, scan, or
+verification challenge when user participation is needed.
 
-Prefer:
+## Ownership and recovery
 
-1. OS keychain / platform credential manager;
-2. encrypted local store;
-3. target CLI local state with `0700` directories and `0600` files;
-4. env vars only as temporary overrides.
+The core does not read or write shared auth-state or keychain items. Unsupported
+password/API-key methods return owner guidance without consuming secret input.
+Cookie import refers to the target's stdin interface. Compatibility commands
+`auth refresh` and `auth forget` hand off to the owner; they do not modify
+credentials or historical records.
 
-Do not store raw credentials, verification codes, auth headers, browser logs, screenshots, or private page bodies in docs, logs, public repos, or contribution drafts.
-
-The public Agent Access core does not write secrets directly. Password/API-key login should be implemented by a target-specific adapter or a user-approved secret store. If no adapter is registered, the command must fail closed rather than logging or storing the secret.
-
-## CLI Auth Error Contract
-
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "auth_required",
-    "message": "Login required",
-    "next_action": "agent-access auth login <name> --method qr"
-  }
-}
-```
-
-## Contribution Boundary
-
-Share only redacted method metadata, generic selectors, error codes, or recovery commands. Never share account identifiers or raw session material without explicit user approval.
+Reuse the target's supported secure input and store. Diagnostics retain method
+names, error codes, and recovery instructions without credentials, account
+identifiers, full sessions, HAR files, or verification codes. Check an unknown
+login outcome before starting the same flow again.

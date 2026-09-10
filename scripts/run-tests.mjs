@@ -25,6 +25,7 @@ const steps = [
   [process.execPath, ['scripts/validate-codex-plugin.mjs']],
   [process.execPath, ['scripts/privacy-probes.mjs']],
   [process.execPath, ['scripts/manifest-overlay-probes.mjs']],
+  [process.execPath, ['--test', 'tests/cli-runtime.test.mjs']],
 ];
 
 try {
