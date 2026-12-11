@@ -16,7 +16,7 @@ env.AGENT_ACCESS_STATE_DIR = stateDir;
 
 const steps = [
   [process.execPath, ['--check', cli]],
-  [cli, ['--help'], { stdout: 'ignore' }],
+  [process.execPath, ['scripts/smoke-cli-help.mjs']],
   [process.execPath, [cli, 'check-manifest']],
   [process.execPath, [cli, 'validate-contracts']],
   [process.execPath, [cli, 'audit-site-patterns']],
